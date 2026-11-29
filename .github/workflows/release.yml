@@ -4,6 +4,9 @@ on:
   release:
     types: [published]
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -26,42 +29,51 @@ jobs:
       - name: Build with Gradle
         run: ./gradlew assembleRelease -P "version=${{ github.ref_name }}"
 
-      # 步骤1：定位未签名APK并解析所在目录（核心修复）
+      # 步骤1：定位未签名APK并解析所在目录
       - name: Locate unsigned APKs and directories
         id: locate_unsigned_apks
         run: |
-          # 查找Normal版本未签名APK并解析目录
-          normal_unsigned=$(find app/build/outputs/apk/normal/release -name "*.apk" | head -n 1)
-          normal_dir=$(dirname "$normal_unsigned")  # 用Shell解析目录路径
-          
-          # 查找Compatible版本未签名APK并解析目录
-          compatible_unsigned=$(find app/build/outputs/apk/compatible/release -name "*.apk" | head -n 1)
-          compatible_dir=$(dirname "$compatible_unsigned")  # 用Shell解析目录路径
-          
-          # 输出变量供后续步骤使用
-          echo "normal_unsigned=$normal_unsigned" >> $GITHUB_OUTPUT
-          echo "normal_dir=$normal_dir" >> $GITHUB_OUTPUT
-          echo "compatible_unsigned=$compatible_unsigned" >> $GITHUB_OUTPUT
-          echo "compatible_dir=$compatible_dir" >> $GITHUB_OUTPUT
+          set -euo pipefail
 
-      # 步骤2：签名Normal版本APK（引用解析后的目录）
+          # 查找 Normal 版本未签名APK并解析目录
+          normal_unsigned=$(find app/build/outputs/apk/normal/release -name "*.apk" | head -n 1)
+          if [ -z "$normal_unsigned" ]; then
+            echo "::error::Normal release APK not found"
+            exit 1
+          fi
+          normal_dir=$(dirname "$normal_unsigned")
+
+          # 查找 Compatible 版本未签名APK并解析目录
+          compatible_unsigned=$(find app/build/outputs/apk/compatible/release -name "*.apk" | head -n 1)
+          if [ -z "$compatible_unsigned" ]; then
+            echo "::error::Compatible release APK not found"
+            exit 1
+          fi
+          compatible_dir=$(dirname "$compatible_unsigned")
+
+          echo "normal_unsigned=$normal_unsigned" >> "$GITHUB_OUTPUT"
+          echo "normal_dir=$normal_dir" >> "$GITHUB_OUTPUT"
+          echo "compatible_unsigned=$compatible_unsigned" >> "$GITHUB_OUTPUT"
+          echo "compatible_dir=$compatible_dir" >> "$GITHUB_OUTPUT"
+
+      # 步骤2：签名 Normal 版本APK
       - name: Sign Normal APK
         id: sign_normal
         uses: ilharp/sign-android-release@v2
         with:
-          releaseDir: ${{ steps.locate_unsigned_apks.outputs.normal_dir }}  # 使用提前解析的目录
+          releaseDir: ${{ steps.locate_unsigned_apks.outputs.normal_dir }}
           signingKey: ${{ secrets.ANDROID_SIGNING_KEY }}
           keyAlias: ${{ secrets.ANDROID_KEY_ALIAS }}
           keyStorePassword: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           keyPassword: ${{ secrets.ANDROID_KEY_PASSWORD }}
           buildToolsVersion: 34.0.0
 
-      # 步骤3：签名Compatible版本APK（引用解析后的目录）
+      # 步骤3：签名 Compatible 版本APK
       - name: Sign Compatible APK
         id: sign_compatible
         uses: ilharp/sign-android-release@v2
         with:
-          releaseDir: ${{ steps.locate_unsigned_apks.outputs.compatible_dir }}  # 使用提前解析的目录
+          releaseDir: ${{ steps.locate_unsigned_apks.outputs.compatible_dir }}
           signingKey: ${{ secrets.ANDROID_SIGNING_KEY }}
           keyAlias: ${{ secrets.ANDROID_KEY_ALIAS }}
           keyStorePassword: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -69,15 +81,29 @@ jobs:
           buildToolsVersion: 34.0.0
 
       # 步骤4：生成签名后APK的校验和
+      # 注意：SHORT_SHA 在 run 内用 shell 变量，不依赖 ${{ env.SHORT_SHA }}
       - name: Generate signed APK checksums
+        id: checksums
         run: |
-          echo "SHORT_SHA=$(git rev-parse --short HEAD)" >> $GITHUB_ENV
-          # 为Normal版本生成校验和
-          sha256sum ${{ steps.sign_normal.outputs.signedFile }} > "CHECKSUMS-Sesame-Normal-${{ github.ref_name }}.${{ env.SHORT_SHA }}-signed.sha256"
-          # 为Compatible版本生成校验和
-          sha256sum ${{ steps.sign_compatible.outputs.signedFile }} > "CHECKSUMS-Sesame-Compatible-${{ github.ref_name }}.${{ env.SHORT_SHA }}-signed.sha256"
+          set -euo pipefail
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          echo "SHORT_SHA=${SHORT_SHA}" >> "$GITHUB_ENV"
+
+          NORMAL_FILE="CHECKSUMS-Sesame-Normal-${{ github.ref_name }}.${SHORT_SHA}-signed.sha256"
+          COMPAT_FILE="CHECKSUMS-Sesame-Compatible-${{ github.ref_name }}.${SHORT_SHA}-signed.sha256"
+
+          sha256sum "${{ steps.sign_normal.outputs.signedFile }}" > "$NORMAL_FILE"
+          sha256sum "${{ steps.sign_compatible.outputs.signedFile }}" > "$COMPAT_FILE"
+
+          echo "normal_checksum=$NORMAL_FILE" >> "$GITHUB_OUTPUT"
+          echo "compat_checksum=$COMPAT_FILE" >> "$GITHUB_OUTPUT"
+
+          echo "Generated checksums:"
+          cat "$NORMAL_FILE" "$COMPAT_FILE"
 
       # 步骤5：上传签名后的APK及校验和到Release
+      # 注意：移除了 generate_release_notes（与自定义 body 冲突）
+      #       body 中移除取不到的 head_commit / pull_request 表达式
       - name: Upload signed assets to Release
         uses: softprops/action-gh-release@v2
         with:
@@ -85,16 +111,15 @@ jobs:
           files: |
             ${{ steps.sign_normal.outputs.signedFile }}
             ${{ steps.sign_compatible.outputs.signedFile }}
-            CHECKSUMS-Sesame-Normal-${{ github.ref_name }}.${{ env.SHORT_SHA }}-signed.sha256
-            CHECKSUMS-Sesame-Compatible-${{ github.ref_name }}.${{ env.SHORT_SHA }}-signed.sha256
+            ${{ steps.checksums.outputs.normal_checksum }}
+            ${{ steps.checksums.outputs.compat_checksum }}
           tag_name: ${{ github.ref_name }}
           draft: false
           append_body: true
-          generate_release_notes: true
           body: |
             ## ✨What's Changed
 
-            ${{ github.event.head_commit.message || github.event.pull_request.title || '无详细信息' }}
+            无详细信息
             > ## 下载说明
               * Normal 为正常版本,适用于`Android 8.0`及以上的系统
               * Compatible 为兼容版本,适用于`Android 7.0`不再向下兼容 参考minSDK24后续不再兼容`
