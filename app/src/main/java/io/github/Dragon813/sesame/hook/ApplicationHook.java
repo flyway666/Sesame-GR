@@ -224,11 +224,6 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
                         }
                     }
                     AccountSwitchController.onAccountRunStarted(uid);
-					try {
-							Thread.sleep(600);
-						} catch (InterruptedException e) {
-							Thread.currentThread().interrupt();
-						}
                     execHandler();
                 }
             };
@@ -356,7 +351,8 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
                                         Log.record("用户已切换");
                                         Toast.show("用户已切换");
                                     });
-                                });                                return;
+                                });
+								return;
                             }
                             UserIdMap.initUser(targetUid);
                         }
