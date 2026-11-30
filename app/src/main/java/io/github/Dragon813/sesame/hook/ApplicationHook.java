@@ -341,22 +341,10 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
                         String currentUid = UserIdMap.getCurrentUid();
                         if (!targetUid.equals(currentUid)) {
                             if (currentUid != null) {
-                                // 切号后的固定等待与重新初始化都很重（sleep + 磁盘IO + 反射），
-                                // 必须放到后台线程，否则切号后宿主登录页会明显卡顿
-                                runInBackground("Sesame-OnResume-Switch", () -> {
-                                    try {
-                                        Thread.sleep(800);
-                                    } catch (InterruptedException e) {
-                                        Thread.currentThread().interrupt();
-                                        return;
-                                    }
-                                    initHandler(true);
-                                    // 日志与 Toast 回主线程，避免 Toast/View 在后台线程被调用
-                                    mainHandler.post(() -> {
-                                        Log.record("用户已切换");
-                                        Toast.show("用户已切换");
-                                    });
-                                });
+                                try { Thread.sleep(1000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                                initHandler(true);
+                                Log.record("用户已切换");
+                                Toast.show("用户已切换");
                                 return;
                             }
                             UserIdMap.initUser(targetUid);
