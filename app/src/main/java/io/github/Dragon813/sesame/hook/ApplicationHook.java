@@ -345,7 +345,7 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
                                 // 必须放到后台线程，否则切号后宿主登录页会明显卡顿
                                 runInBackground("Sesame-OnResume-Switch", () -> {
                                     try {
-                                        Thread.sleep(800);
+                                        Thread.sleep(600);
                                     } catch (InterruptedException e) {
                                         Thread.currentThread().interrupt();
                                         return;
