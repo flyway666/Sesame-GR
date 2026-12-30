@@ -400,7 +400,7 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
                                 // 放到后台串行队列，避免切号后宿主登录页卡顿和多次 onResume 重复初始化
                                 scheduleInit(() -> {
                                     try {
-                                        Thread.sleep(600);
+                                        Thread.sleep(1000);
                                     } catch (InterruptedException e) {
                                         Thread.currentThread().interrupt();
                                         return;
