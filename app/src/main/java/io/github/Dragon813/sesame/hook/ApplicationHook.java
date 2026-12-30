@@ -177,6 +177,44 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
     /** 已排定的下一轮执行任务，重新初始化时需取消，避免旧定时器重复触发。 */
     private static Runnable delayedExecRunnable;
 
+    /**
+     * 切号/服务重建时的初始化很重（stopTask 等待、端口重试 sleep、磁盘 IO、反射 Hook），
+     * 统一放到单线程后台串行执行，避免卡住宿主主线程；短时间内的重复触发合并为一次。
+     */
+    private static final java.util.concurrent.ExecutorService INIT_EXECUTOR =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread thread = new Thread(r, "Sesame-Init");
+                thread.setDaemon(true);
+                return thread;
+            });
+    private static final AtomicInteger initPending = new AtomicInteger();
+    private static volatile long lastInitSubmitAt = 0L;
+
+    private static void scheduleInit(Runnable task) {
+        long now = System.currentTimeMillis();
+        if (now - lastInitSubmitAt < 1500L || !initPending.compareAndSet(0, 1)) {
+            return;
+        }
+        lastInitSubmitAt = now;
+        try {
+            INIT_EXECUTOR.execute(() -> {
+                try {
+                    if (mainHandler == null) {
+                        mainHandler = new Handler(Looper.getMainLooper());
+                    }
+                    task.run();
+                } catch (Throwable t) {
+                    Log.printStackTrace(TAG + "#后台初始化失败", t);
+                } finally {
+                    initPending.set(0);
+                }
+            });
+        } catch (Throwable t) {
+            initPending.set(0);
+            Log.printStackTrace(TAG + "#提交后台初始化失败", t);
+        }
+    }
+
     private static BaseTask mainTask;
 
     /** 自动切号调度器与宿主交互入口。 */
@@ -347,17 +385,20 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
                             return;
                         }
                         if (!init) {
-                            if (initHandler(true)) {
-                                init = true;
-                            }
+                            // initHandler 非常重，不能阻塞宿主 onResume 主线程
+                            scheduleInit(() -> {
+                                if (initHandler(true)) {
+                                    init = true;
+                                }
+                            });
                             return;
                         }
                         String currentUid = UserIdMap.getCurrentUid();
                         if (!targetUid.equals(currentUid)) {
                             if (currentUid != null) {
-								// 切号后的固定等待与重新初始化都很重（sleep + 磁盘IO + 反射），
-                                // 必须放到后台线程，否则切号后宿主登录页会明显卡顿
-                                runInBackground("Sesame-OnResume-Switch", () -> {
+                                // 切号后的固定等待与重新初始化都很重（sleep + stopTask等待 + 磁盘IO + 反射），
+                                // 放到后台串行队列，避免切号后宿主登录页卡顿和多次 onResume 重复初始化
+                                scheduleInit(() -> {
                                     try {
                                         Thread.sleep(600);
                                     } catch (InterruptedException e) {
@@ -527,11 +568,18 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
                             }
                         });
                         dayCalendar = Calendar.getInstance();
-                        Statistics.load();
-                        FriendWatch.load();
-                        if (initHandler(true)) {
-                            init = true;
-                        }
+                        // 服务重建/切号时这里也在宿主主线程，初始化统一交给后台串行队列
+                        scheduleInit(() -> {
+                            try {
+                                Statistics.load();
+                                FriendWatch.load();
+                                if (initHandler(true)) {
+                                    init = true;
+                                }
+                            } catch (Throwable t) {
+                                Log.printStackTrace(TAG + "#服务初始化失败", t);
+                            }
+                        });
                     }
                 });
                 Log.i(TAG, "hook service onCreate successfully");
