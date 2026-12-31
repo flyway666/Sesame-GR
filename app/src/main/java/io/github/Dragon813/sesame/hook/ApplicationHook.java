@@ -189,13 +189,12 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
             });
     private static final AtomicInteger initPending = new AtomicInteger();
     private static volatile long lastInitSubmitAt = 0L;
+    /** 最近一次 force 加载成功的账号与时间：同一账号短时间内的重复 force 初始化直接复用 */
+    private static volatile String lastLoadedUid = null;
+    private static volatile long lastLoadedAt = 0L;
 
-    private static void scheduleInit(Runnable task) {
-        long now = System.currentTimeMillis();
-        if (now - lastInitSubmitAt < 1500L || !initPending.compareAndSet(0, 1)) {
-            return;
-        }
-        lastInitSubmitAt = now;
+    /** 提交到单线程后台队列（与初始化严格串行，不节流，供服务销毁等必须执行的清理使用） */
+    private static void submitInit(Runnable task) {
         try {
             INIT_EXECUTOR.execute(() -> {
                 try {
@@ -205,6 +204,23 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
                     task.run();
                 } catch (Throwable t) {
                     Log.printStackTrace(TAG + "#后台初始化失败", t);
+                }
+            });
+        } catch (Throwable t) {
+            Log.printStackTrace(TAG + "#提交后台初始化失败", t);
+        }
+    }
+
+    private static void scheduleInit(Runnable task) {
+        long now = System.currentTimeMillis();
+        if (now - lastInitSubmitAt < 1500L || !initPending.compareAndSet(0, 1)) {
+            return;
+        }
+        lastInitSubmitAt = now;
+        try {
+            submitInit(() -> {
+                try {
+                    task.run();
                 } finally {
                     initPending.set(0);
                 }
@@ -597,10 +613,14 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
                         }
                         Log.record("支付宝前台服务被销毁");
                         NotificationUtil.updateStatusText("支付宝前台服务被销毁");
-                        destroyHandler(true);
-                        FriendWatch.unload();
-                        Statistics.unload();
-                        restartByBroadcast();
+                        // destroyHandler 内部会等待所有任务线程结束并卸载全部 Xposed Hook，
+                        // 切号时服务被销毁重建会在宿主主线程直接卡住界面，必须放到后台串行队列
+                        submitInit(() -> {
+                            destroyHandler(true);
+                            FriendWatch.unload();
+                            Statistics.unload();
+                            restartByBroadcast();
+                        });
                     }
                 });
             } catch (Throwable t) {
@@ -946,6 +966,20 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
         if (service == null) {
             return false;
         }
+        // 切号时 onResume / 服务重建 / 服务销毁广播 / 自动切号会接连触发 force 初始化，
+        // 同一账号 3 秒内已加载成功就直接复用，避免反复 stopTask 等待并卸载重装全部 Hook
+        if (Boolean.TRUE.equals(force)) {
+            String uid = getUserId();
+            if (uid != null && uid.equals(lastLoadedUid)
+                    && System.currentTimeMillis() - lastLoadedAt < 3000L) {
+                offline = false;
+                if (Boolean.TRUE.equals(startMain)) {
+                    AccountSwitchController.onAccountRunStarted(uid);
+                    execHandler();
+                }
+                return true;
+            }
+        }
 
         destroyHandler(force);
         try {
@@ -966,8 +1000,8 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
                     return false;
                 }
 
-                //调用 startIfNeeded 方法，参数与 Kotlin 保持一致
-                ModuleHttpServerManager.getInstance().startIfNeeded(8080, "ET3vB^#td87sQqKaY*eMUJXP", processName, "com.eg.android.AlipayGphone");
+                // HTTP 服务启动移到本方法末尾后台执行：端口占用时内部会 sleep 重试约 2 秒，
+                // 放在最前面会顶住账号配置/模型/RPC 加载，拖慢切号后的恢复
 
                 UserIdMap.initUser(userId);
                 Model.initAllModel();
@@ -1089,6 +1123,12 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
                         + "，账号数：" + AccountSwitchConfig.getSwitchEnabledAccounts().size()
                         + "/" + AccountSwitchConfig.getAccountSwitchAccounts().size());
                 Toast.show("芝麻粒加载成功");
+                lastLoadedUid = userId;
+                lastLoadedAt = System.currentTimeMillis();
+                // 端口占用时最多重试 sleep 2 秒，放到最后后台启动，不阻塞切号恢复
+                runInBackground("Sesame-HttpServer", () ->
+                        ModuleHttpServerManager.getInstance().startIfNeeded(
+                                8080, "ET3vB^#td87sQqKaY*eMUJXP", processName, "com.eg.android.AlipayGphone"));
             }
             offline = false;
             if (startMain) {
@@ -1106,6 +1146,11 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
 
     private synchronized static void destroyHandler(Boolean force) {
         try {
+            if (Boolean.TRUE.equals(force)) {
+                // 内存状态即将卸载，清掉同账号初始化去重标记，确保服务重建后能重新加载
+                lastLoadedUid = null;
+                lastLoadedAt = 0L;
+            }
             if (force) {
                 if (service != null) {
                     stopHandler();
