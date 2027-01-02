@@ -187,11 +187,10 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
                 thread.setDaemon(true);
                 return thread;
             });
-    private static final AtomicInteger initPending = new AtomicInteger();
-    private static volatile long lastInitSubmitAt = 0L;
-    /** 最近一次 force 加载成功的账号与时间：同一账号短时间内的重复 force 初始化直接复用 */
+    /** 最近一次 force 加载成功的账号与时间；memoryLoaded 表示当前内存配置/模型是否仍处于已加载状态 */
     private static volatile String lastLoadedUid = null;
     private static volatile long lastLoadedAt = 0L;
+    private static volatile boolean memoryLoaded = false;
 
     /** 提交到单线程后台队列（与初始化严格串行，不节流，供服务销毁等必须执行的清理使用） */
     private static void submitInit(Runnable task) {
@@ -211,23 +210,27 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
         }
     }
 
-    private static void scheduleInit(Runnable task) {
-        long now = System.currentTimeMillis();
-        if (now - lastInitSubmitAt < 1500L || !initPending.compareAndSet(0, 1)) {
-            return;
-        }
-        lastInitSubmitAt = now;
-        try {
-            submitInit(() -> {
-                try {
-                    task.run();
-                } finally {
-                    initPending.set(0);
+    /** 等待宿主登录态稳定：连续两次读到目标账号即返回，最多等 timeoutMillis。 */
+    private static boolean waitAccountStable(String targetUid, long timeoutMillis) {
+        long deadline = System.currentTimeMillis() + timeoutMillis;
+        int stable = 0;
+        while (true) {
+            if (targetUid.equals(getUserId())) {
+                if (++stable >= 2) {
+                    return true;
                 }
-            });
-        } catch (Throwable t) {
-            initPending.set(0);
-            Log.printStackTrace(TAG + "#提交后台初始化失败", t);
+            } else {
+                stable = 0;
+            }
+            if (System.currentTimeMillis() >= deadline) {
+                return targetUid.equals(getUserId());
+            }
+            try {
+                Thread.sleep(200);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
         }
     }
 
@@ -401,8 +404,9 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
                             return;
                         }
                         if (!init) {
-                            // initHandler 非常重，不能阻塞宿主 onResume 主线程
-                            scheduleInit(() -> {
+                            // initHandler 非常重，不能阻塞宿主 onResume 主线程；
+                            // 走不节流的串行队列，避免启动/切号时的初始化被合并窗口吞掉
+                            submitInit(() -> {
                                 if (initHandler(true)) {
                                     init = true;
                                 }
@@ -411,26 +415,23 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
                         }
                         String currentUid = UserIdMap.getCurrentUid();
                         if (!targetUid.equals(currentUid)) {
-                            if (currentUid != null) {
-                                // 切号后的固定等待与重新初始化都很重（sleep + stopTask等待 + 磁盘IO + 反射），
-                                // 放到后台串行队列，避免切号后宿主登录页卡顿和多次 onResume 重复初始化
-                                scheduleInit(() -> {
-                                    try {
-                                        Thread.sleep(1000);
-                                    } catch (InterruptedException e) {
-                                        Thread.currentThread().interrupt();
-                                        return;
-                                    }
-                                    initHandler(true);
-                                    // 日志与 Toast 回主线程，避免 Toast/View 在后台线程被调用
-                                    mainHandler.post(() -> {
-                                        Log.record("用户已切换");
-                                        Toast.show("用户已切换");
-                                    });
+                            // 切号后的等待与重新初始化都很重（stopTask等待 + 磁盘IO + 反射），
+                            // 放到后台串行队列；这里用不节流的 submitInit，保证每次账号变化都被处理，
+                            // 重复触发由 initHandler 的 memoryLoaded 去重直接复用，不会重复重装
+                            submitInit(() -> {
+                                // 最多等 1000ms 让宿主登录态稳定：每 200ms 检查一次，
+                                // 连续两次已是目标账号就立刻加载，不再无条件睡满 1 秒
+                                if (!waitAccountStable(targetUid, 1000L)) {
+                                    return;
+                                }
+                                initHandler(true);
+                                // 日志与 Toast 回主线程，避免 Toast/View 在后台线程被调用
+                                mainHandler.post(() -> {
+                                    Log.record("用户已切换");
+                                    Toast.show("用户已切换");
                                 });
-                                return;
-                            }
-                            UserIdMap.initUser(targetUid);
+                            });
+                            return;
                         }
                         if (offline) {
                             offline = false;
@@ -585,7 +586,7 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
                         });
                         dayCalendar = Calendar.getInstance();
                         // 服务重建/切号时这里也在宿主主线程，初始化统一交给后台串行队列
-                        scheduleInit(() -> {
+                        submitInit(() -> {
                             try {
                                 Statistics.load();
                                 FriendWatch.load();
@@ -619,7 +620,8 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
                             destroyHandler(true);
                             FriendWatch.unload();
                             Statistics.unload();
-                            restartByBroadcast();
+                            // 不再发 restart 广播：服务重建的 onCreate/onResume 已经会提交初始化，
+                            // 广播会另起线程重入 initHandler，造成同一账号反复 destroy + init
                         });
                     }
                 });
@@ -966,12 +968,11 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
         if (service == null) {
             return false;
         }
-        // 切号时 onResume / 服务重建 / 服务销毁广播 / 自动切号会接连触发 force 初始化，
-        // 同一账号 3 秒内已加载成功就直接复用，避免反复 stopTask 等待并卸载重装全部 Hook
+        // 切号时 onResume / 服务重建 / 自动切号会接连触发 force 初始化，
+        // 只要内存仍是当前账号已加载状态就直接复用，避免反复 stopTask 等待并卸载重装全部 Hook
         if (Boolean.TRUE.equals(force)) {
             String uid = getUserId();
-            if (uid != null && uid.equals(lastLoadedUid)
-                    && System.currentTimeMillis() - lastLoadedAt < 3000L) {
+            if (uid != null && uid.equals(lastLoadedUid) && memoryLoaded) {
                 offline = false;
                 if (Boolean.TRUE.equals(startMain)) {
                     AccountSwitchController.onAccountRunStarted(uid);
@@ -1125,6 +1126,7 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
                 Toast.show("芝麻粒加载成功");
                 lastLoadedUid = userId;
                 lastLoadedAt = System.currentTimeMillis();
+                memoryLoaded = true;
                 // 端口占用时最多重试 sleep 2 秒，放到最后后台启动，不阻塞切号恢复
                 runInBackground("Sesame-HttpServer", () ->
                         ModuleHttpServerManager.getInstance().startIfNeeded(
@@ -1147,9 +1149,9 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
     private synchronized static void destroyHandler(Boolean force) {
         try {
             if (Boolean.TRUE.equals(force)) {
-                // 内存状态即将卸载，清掉同账号初始化去重标记，确保服务重建后能重新加载
-                lastLoadedUid = null;
-                lastLoadedAt = 0L;
+                // 内存状态即将卸载，标记已加载状态失效；保留 lastLoadedUid，
+                // 供重新加载完成后识别「同账号的重复 force 触发」并直接复用
+                memoryLoaded = false;
             }
             if (force) {
                 if (service != null) {
@@ -1626,15 +1628,19 @@ public class ApplicationHook implements IXposedHookLoadPackage, IXposedHookZygot
                     case "com.eg.android.AlipayGphone.sesame.restart":
                         String userId = intent.getStringExtra("userId");
                         if (StringUtil.isEmpty(userId) || Objects.equals(UserIdMap.getCurrentUid(), userId)) {
+                            // 手动重启需要重新加载配置：清掉同账号去重标记，并纳入初始化串行队列，
+                            // 避免另起线程与 onCreate/onResume 抢 synchronized 锁反复 destroy + init
                             BroadcastReceiver.PendingResult r = goAsync();
-                            new Thread(() -> {
+                            submitInit(() -> {
                                 try {
+                                    lastLoadedUid = null;
                                     initHandler(true);
                                 } catch (Throwable th) {
                                     Log.printStackTrace(TAG, th);
+                                } finally {
+                                    r.finish();
                                 }
-                                r.finish();
-                            }, "Sesame-Restart").start();
+                            });
                         }
                         break;
                     case "com.eg.android.AlipayGphone.sesame.execute":
